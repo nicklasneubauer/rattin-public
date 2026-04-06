@@ -12,59 +12,6 @@ import type { SavedList } from "./storage/saved-list.js";
 export type LogLevel = "info" | "warn" | "err";
 export type LogFn = (level: LogLevel, msg: string, data?: unknown) => void;
 
-// ── WebTorrent (minimal interfaces for what the server uses) ─────────
-
-export interface TorrentBitfield {
-  get(index: number): boolean;
-}
-
-export interface TorrentFile {
-  name: string;
-  path: string;
-  length: number;
-  downloaded: number;
-  offset: number;
-  /** Private API — exposed via torrent-compat */
-  _endPiece: number;
-  select(): void;
-  deselect(): void;
-  createReadStream(opts?: { start?: number; end?: number }): Readable;
-}
-
-export interface Torrent {
-  infoHash: string;
-  name: string;
-  pieceLength: number;
-  bitfield: TorrentBitfield;
-  files: TorrentFile[];
-  paused: boolean;
-  ready: boolean;
-  magnetURI: string;
-  progress: number;
-  downloadSpeed: number;
-  uploadSpeed: number;
-  numPeers: number;
-  downloaded: number;
-  uploaded: number;
-  length: number;
-  pause(): void;
-  resume(): void;
-  destroy(opts?: { destroyStore?: boolean }): void;
-  select(start: number, end: number, priority?: number): void;
-  deselect(start: number, end: number): void;
-  on(event: string, listener: (...args: unknown[]) => void): void;
-  removeListener(event: string, listener: (...args: unknown[]) => void): void;
-}
-
-export interface TorrentClient {
-  torrents: Torrent[];
-  add(magnetURI: string, opts?: Record<string, unknown>, callback?: (torrent: Torrent) => void): Torrent;
-  remove(torrentId: string, opts?: Record<string, unknown>, callback?: (err?: Error) => void): void;
-  seed(input: unknown, opts?: Record<string, unknown>, callback?: (torrent: Torrent) => void): Torrent;
-  on(event: string, listener: (...args: unknown[]) => void): void;
-  destroy(callback?: (err?: Error) => void): void;
-}
-
 // ── Seek Index ────────────────────────────────────────────────────────
 
 export interface SeekEntry {
@@ -261,7 +208,6 @@ export interface IdleTracker {
 // ── Server Context ────────────────────────────────────────────────────
 
 export interface ServerContext {
-  client: TorrentClient;
   DOWNLOAD_PATH: string;
   TRANSCODE_PATH: string;
   durationCache: Map<string, number>;
@@ -280,11 +226,4 @@ export interface ServerContext {
   watchHistory: WatchHistory;
   savedList: SavedList;
   log: LogFn;
-  diskPath(torrent: Torrent, file: TorrentFile): string;
-  isFileComplete(torrent: Torrent, file: TorrentFile): boolean;
-  cleanupTorrentCaches(infoHash: string, torrent?: Torrent): void;
-  trackStreamOpen(infoHash: string): void;
-  trackStreamClose(infoHash: string): void;
-  streamTracking(req: Request, res: Response, next: NextFunction): void;
-  initClient(): TorrentClient;
 }

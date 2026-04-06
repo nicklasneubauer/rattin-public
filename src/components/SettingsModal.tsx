@@ -1,5 +1,5 @@
 import { useState, useEffect } from "react";
-import { getDebridStatus, verifyDebridKey, setDebridConfig, deleteDebridConfig, setDebridMode, getCacheSize, clearCache, clearWatchHistory, clearSavedList, getWatchHistoryCount, getSavedListCount } from "../lib/api";
+import { getDebridStatus, verifyDebridKey, setDebridConfig, deleteDebridConfig, getCacheSize, clearCache, clearWatchHistory, clearSavedList, getWatchHistoryCount, getSavedListCount } from "../lib/api";
 import "./SettingsModal.css";
 
 interface SettingsModalProps {
@@ -20,6 +20,7 @@ export default function SettingsModal({ onClose }: SettingsModalProps) {
     mode?: "on" | "off";
     provider?: string | null;
   } | null>(null);
+  // mode state removed — always "on" (debrid-only)
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
   const [cacheSize, setCacheSize] = useState<{ bytes: number; formatted: string } | null>(null);
@@ -137,8 +138,8 @@ export default function SettingsModal({ onClose }: SettingsModalProps) {
               )}
             </div>
             <p className="pair-desc">
-              Route torrents through a debrid service for instant streaming, full seeking, and IP privacy.
-              Supports{" "}
+              All streams are routed through a debrid service for instant playback, full seeking, and IP privacy.
+              Your IP is never connected to a torrent swarm. Supports{" "}
               <a href="https://real-debrid.com" target="_blank" rel="noopener noreferrer" className="settings-link">
                 Real-Debrid
               </a>{" "}
@@ -146,7 +147,7 @@ export default function SettingsModal({ onClose }: SettingsModalProps) {
               <a href="https://torbox.app" target="_blank" rel="noopener noreferrer" className="settings-link">
                 TorBox
               </a>
-              . Requires your own account — this is optional.
+              . Requires your own account.
             </p>
 
             {!status ? (
@@ -174,23 +175,6 @@ export default function SettingsModal({ onClose }: SettingsModalProps) {
                     </span>
                   </div>
                 )}
-                <div className="settings-info-row">
-                  <span className="settings-info-label">Enabled</span>
-                  <select
-                    className="settings-mode-select"
-                    value={status.mode === "off" ? "off" : "on"}
-                    onChange={async (e) => {
-                      const mode = e.target.value as "on" | "off";
-                      try {
-                        await setDebridMode(mode);
-                        setStatus((prev) => prev ? { ...prev, mode } : prev);
-                      } catch {}
-                    }}
-                  >
-                    <option value="on">On</option>
-                    <option value="off">Off (use WebTorrent)</option>
-                  </select>
-                </div>
                 <button className="settings-remove-btn" onClick={handleRemove}>
                   Disconnect
                 </button>

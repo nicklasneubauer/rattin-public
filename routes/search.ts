@@ -1,9 +1,8 @@
 import type { Express, Request, Response } from "express";
-import { scoreTorrent, parseTags, findEpisodeFile as findEpisodeFileFromList, findLargestVideoFile, hasWrongEpisode, coversTargetSeason } from "../lib/torrent/torrent-scoring.js";
-import { fmtBytes, throttle } from "../lib/media/media-utils.js";
+import { scoreTorrent, parseTags, hasWrongEpisode, coversTargetSeason } from "../lib/torrent/torrent-scoring.js";
 import { searchTorrentio } from "../lib/torrent/torrentio.js";
-import { getDebridProvider, setActiveDebridStream, getDebridMode } from "../lib/torrent/debrid.js";
-import type { ServerContext, Torrent } from "../lib/types.js";
+import { getDebridProvider, setActiveDebridStream } from "../lib/torrent/debrid.js";
+import type { ServerContext } from "../lib/types.js";
 
 interface SearchResult {
   name: string;
@@ -22,9 +21,7 @@ interface SearchResult {
 }
 
 export default function searchRoutes(app: Express, ctx: ServerContext): void {
-  const { log, DOWNLOAD_PATH, availabilityCache, AVAIL_TTL } = ctx;
-  // Access ctx.client via getter (not destructured) so deferred init is visible
-  const client = () => ctx.client;
+  const { log, availabilityCache, AVAIL_TTL } = ctx;
 
 const TRACKERS = [
   "udp://tracker.opentrackr.org:1337/announce",
@@ -61,12 +58,10 @@ async function searchTPB(query: string): Promise<SearchResult[]> {
 
 async function searchEZTV(query: string, imdbId: string | undefined): Promise<SearchResult[]> {
   if (!imdbId) return [];
-  // EZTV API requires IMDB ID (numeric part only)
   const numericId = imdbId.replace(/\D/g, "");
   if (!numericId) return [];
   try {
     const results: SearchResult[] = [];
-    // Fetch up to 3 pages to get good coverage
     for (let page = 1; page <= 3; page++) {
       const url = `https://eztvx.to/api/get-torrents?imdb_id=${numericId}&limit=100&page=${page}`;
       const resp = await fetch(url, {
@@ -90,7 +85,6 @@ async function searchEZTV(query: string, imdbId: string | undefined): Promise<Se
       }
       if (data.torrents.length < 100) break;
     }
-    // Filter by query terms (to match specific episode)
     const terms = query.toLowerCase().split(/\s+/);
     return results.filter((r) => {
       const name = r.name.toLowerCase();
@@ -363,74 +357,6 @@ app.post("/api/search-streams", async (req: Request, res: Response) => {
   }
 });
 
-// Resolve metadata for a list of infoHashes to determine file formats
-app.post("/api/resolve-formats", async (req: Request, res: Response) => {
-  const { infoHashes } = req.body as { infoHashes: string[] };
-  if (!infoHashes || !Array.isArray(infoHashes)) {
-    return res.status(400).json({ error: "infoHashes array required" });
-  }
-
-  const results: Record<string, { files: string[]; numPeers: number }> = {};
-
-  await Promise.all(infoHashes.map((hash) => {
-    return new Promise<void>((resolve) => {
-      // Already loaded?
-      const existing = client().torrents.find((t) => t.infoHash === hash);
-      if (existing && existing.files.length > 0) {
-        const files = existing.files.map((f) => f.name);
-        results[hash] = { files, numPeers: existing.numPeers };
-        resolve();
-        return;
-      }
-
-      // Resolve metadata (just file list, deselect all files to avoid downloading)
-      const magnet = `magnet:?xt=urn:btih:${hash}&tr=${TRACKERS.map(encodeURIComponent).join("&tr=")}`;
-      const timeout = setTimeout(() => {
-        // Timed out — remove if we added it just for metadata
-        if (!existing) {
-          const t = client().torrents.find((t) => t.infoHash === hash);
-          if (t) try { t.destroy({ destroyStore: true }); } catch {}
-        }
-        resolve();
-      }, 8000);
-
-      try {
-        const t = client().add(magnet, { path: DOWNLOAD_PATH, deselect: true });
-        t.on("ready", () => {
-          clearTimeout(timeout);
-          const files = t.files.map((f) => f.name);
-          results[hash] = { files, numPeers: t.numPeers };
-          // Don't destroy — keep for potential playback
-          t.files.forEach((f) => { try { f.deselect(); } catch {} });
-          resolve();
-        });
-        t.on("error", () => { clearTimeout(timeout); resolve(); });
-      } catch {
-        clearTimeout(timeout);
-        resolve();
-      }
-    });
-  }));
-
-  res.json(results);
-});
-
-// Lightweight endpoint to poll live peer counts for loaded torrents
-app.post("/api/live-peers", (req: Request, res: Response) => {
-  const { infoHashes } = req.body as { infoHashes: string[] };
-  if (!infoHashes || !Array.isArray(infoHashes)) {
-    return res.status(400).json({ error: "infoHashes array required" });
-  }
-  const results: Record<string, { numPeers: number; downloadSpeed: number }> = {};
-  for (const hash of infoHashes) {
-    const t = client().torrents.find((t) => t.infoHash === hash);
-    if (t) {
-      results[hash] = { numPeers: t.numPeers, downloadSpeed: t.downloadSpeed };
-    }
-  }
-  res.json(results);
-});
-
 interface TorrentPlayResult {
   infoHash: string;
   fileIndex: number;
@@ -438,32 +364,7 @@ interface TorrentPlayResult {
   torrentName: string;
   totalSize: number;
   tags: string[];
-  debridStreamKey?: string;
-}
-
-function respondWithTorrent(torrent: Torrent, season: number | undefined, episode: number | undefined, tags: string[], preferredFileIdx?: number): TorrentPlayResult | null {
-  let videoFile: { file: { name: string; length: number }; index: number } | null = null;
-
-  // If we have a preferred fileIdx from Torrentio, use it directly
-  if (preferredFileIdx !== undefined && preferredFileIdx >= 0 && preferredFileIdx < torrent.files.length) {
-    const f = torrent.files[preferredFileIdx];
-    videoFile = { file: { name: f.name, length: f.length }, index: preferredFileIdx };
-  } else if (season && episode) {
-    videoFile = findEpisodeFile(torrent, season, episode);
-  } else {
-    videoFile = findLargestVideo(torrent);
-  }
-
-  if (!videoFile) return null;
-  (torrent.files[videoFile.index] as { select(): void }).select();
-  return {
-    infoHash: torrent.infoHash,
-    fileIndex: videoFile.index,
-    fileName: videoFile.file.name,
-    torrentName: torrent.name,
-    totalSize: torrent.length,
-    tags,
-  };
+  debridStreamKey: string;
 }
 
 app.post("/api/auto-play", async (req: Request, res: Response) => {
@@ -471,6 +372,11 @@ app.post("/api/auto-play", async (req: Request, res: Response) => {
     title: string; year?: number; type?: string; season?: number; episode?: number; imdbId?: string;
   };
   if (!title) return res.status(400).json({ error: "Title is required" });
+
+  const debrid = getDebridProvider();
+  if (!debrid) {
+    return res.status(400).json({ error: "debrid_not_configured" });
+  }
 
   let results: SearchResult[];
   if (type === "tv" && season && episode) {
@@ -516,8 +422,7 @@ app.post("/api/auto-play", async (req: Request, res: Response) => {
       return res.status(404).json({ error: "not_found" });
     }
 
-    // Prefer best 1080p torrent for auto-play (best balance of quality and size)
-    // Fall back to overall best if no 1080p is available
+    // Prefer best 1080p torrent for auto-play
     const best1080 = scored.find((r) => /1080p/i.test(r.name));
     if (best1080) {
       const topIdx = scored.indexOf(best1080);
@@ -529,118 +434,26 @@ app.post("/api/auto-play", async (req: Request, res: Response) => {
     }
 
     // Try debrid — loop through top candidates until one works
-    const debrid = getDebridProvider();
-    const debridOn = debrid && getDebridMode() === "on";
-    if (debridOn) {
-      const candidates = scored.slice(0, 5);
-      for (const candidate of candidates) {
-        const tags = parseTags(candidate.name);
-        const trackerParams = TRACKERS.map((t) => `&tr=${encodeURIComponent(t)}`).join("");
-        const magnet = `magnet:?xt=urn:btih:${candidate.infoHash}&dn=${encodeURIComponent(candidate.name)}${trackerParams}`;
-        try {
-          log("info", "Auto-play selected", { name: candidate.name, score: candidate.score, seeders: candidate.seeders });
-          const stream = await debrid.unrestrict(magnet, candidate.fileIdx);
-          log("info", "Auto-play via debrid", { name: candidate.name, filename: stream.filename });
-          const debridStreamKey = setActiveDebridStream(candidate.infoHash, stream.url, stream.files);
-          return res.json({
-            infoHash: candidate.infoHash, fileIndex: stream.fileIndex, fileName: stream.filename,
-            torrentName: candidate.name, totalSize: stream.filesize, tags, debridStreamKey,
-          } satisfies TorrentPlayResult);
-        } catch (err) {
-          log("warn", "Debrid failed for candidate, trying next", { name: candidate.name, error: (err as Error).message });
-        }
-      }
-      log("err", "Debrid failed for all candidates", {});
-      return res.status(502).json({ error: "debrid_failed" });
-    }
-
-    const best = scored[0];
-    log("info", "Auto-play selected", { name: best.name, score: best.score, seeders: best.seeders, source: best.source });
-    const tags = parseTags(best.name);
-    const trackerParams = TRACKERS.map((t) => `&tr=${encodeURIComponent(t)}`).join("");
-    const magnet = `magnet:?xt=urn:btih:${best.infoHash}&dn=${encodeURIComponent(best.name)}${trackerParams}`;
-
-    // Reuse existing torrent if already in client
-    const existing = client().torrents.find(
-      (t) => t.infoHash === best.infoHash || t.infoHash === best.infoHash.toLowerCase()
-    );
-
-    const autoSeason = type === "tv" ? season : undefined;
-    const autoEpisode = type === "tv" ? episode : undefined;
-
-    if (existing) {
-      // Already ready with files — return immediately
-      if (existing.files && existing.files.length > 0) {
-        const result = respondWithTorrent(existing, autoSeason, autoEpisode, tags);
-        if (result) return res.json(result);
-        // Torrent is ready but no matching video — don't wait for "ready" (it already fired)
-        log("info", "Existing torrent has no matching video, retrying fresh", { infoHash: existing.infoHash });
-        try { existing.destroy({ destroyStore: false }); } catch {}
-      } else {
-        // Still loading metadata — wait for ready
-        log("info", "Waiting for existing torrent metadata", { infoHash: existing.infoHash });
-        try {
-          await new Promise<void>((resolve, reject) => {
-            const timeout = setTimeout(() => reject(new Error("Timed out")), 30000);
-            existing.on("ready", () => { clearTimeout(timeout); resolve(); });
-            existing.on("error", (err) => { clearTimeout(timeout); reject(err); });
-          });
-          const result = respondWithTorrent(existing, autoSeason, autoEpisode, tags);
-          if (result) return res.json(result);
-        } catch {}
-        // If still no good, remove the stuck torrent and try fresh
-        log("info", "Removing stuck torrent, retrying", { infoHash: existing.infoHash });
-        try { existing.destroy({ destroyStore: false }); } catch {}
-      }
-    }
-
-    await new Promise<TorrentPlayResult>((resolve, reject) => {
-      const timeout = setTimeout(() => reject(new Error("Timed out waiting for metadata")), 30000);
-      let torrent: Torrent;
+    const candidates = scored.slice(0, 5);
+    for (const candidate of candidates) {
+      const tags = parseTags(candidate.name);
+      const trackerParams = TRACKERS.map((t) => `&tr=${encodeURIComponent(t)}`).join("");
+      const magnet = `magnet:?xt=urn:btih:${candidate.infoHash}&dn=${encodeURIComponent(candidate.name)}${trackerParams}`;
       try {
-        torrent = client().add(magnet, { path: DOWNLOAD_PATH, deselect: true });
+        log("info", "Auto-play selected", { name: candidate.name, score: candidate.score, seeders: candidate.seeders });
+        const stream = await debrid.unrestrict(magnet, candidate.fileIdx);
+        log("info", "Auto-play via debrid", { name: candidate.name, filename: stream.filename });
+        const debridStreamKey = setActiveDebridStream(candidate.infoHash, stream.url, stream.files);
+        return res.json({
+          infoHash: candidate.infoHash, fileIndex: stream.fileIndex, fileName: stream.filename,
+          torrentName: candidate.name, totalSize: stream.filesize, tags, debridStreamKey,
+        } satisfies TorrentPlayResult);
       } catch (err) {
-        clearTimeout(timeout);
-        reject(err);
-        return;
+        log("warn", "Debrid failed for candidate, trying next", { name: candidate.name, error: (err as Error).message });
       }
-      torrent.on("error", (err) => {
-        clearTimeout(timeout);
-        reject(err);
-      });
-      torrent.on("ready", () => {
-        clearTimeout(timeout);
-
-        torrent.on("download", throttle(() => {
-          log("info", "Progress", {
-            name: torrent.name,
-            progress: (torrent.progress * 100).toFixed(1) + "%",
-            down: fmtBytes(torrent.downloadSpeed) + "/s",
-            peers: torrent.numPeers,
-          });
-        }, 10000));
-
-        torrent.on("done", () => {
-          log("info", "Download complete", { name: torrent.name });
-          torrent.pause();
-        });
-
-        torrent.on("error", (err) => log("err", "Torrent error", { error: (err as Error).message }));
-
-        const result = respondWithTorrent(torrent, autoSeason, autoEpisode, tags);
-        if (!result) {
-          reject(new Error("No video files found in torrent"));
-          return;
-        }
-
-        resolve(result);
-      });
-    }).then((data) => {
-      if (!res.headersSent) res.json(data);
-    }).catch((err) => {
-      log("err", "Auto-play torrent failed", { error: (err as Error).message });
-      if (!res.headersSent) res.status(500).json({ error: "stream_failed" });
-    });
+    }
+    log("err", "Debrid failed for all candidates", {});
+    return res.status(502).json({ error: "debrid_failed" });
   } catch (err) {
     log("err", "Auto-play failed", { error: (err as Error).message });
     if (!res.headersSent) res.status(500).json({ error: "stream_failed" });
@@ -654,96 +467,32 @@ app.post("/api/play-torrent", async (req: Request, res: Response) => {
   };
   if (!infoHash) return res.status(400).json({ error: "infoHash is required" });
 
+  const debrid = getDebridProvider();
+  if (!debrid) {
+    return res.status(400).json({ error: "debrid_not_configured" });
+  }
+
   const tags = parseTags(name || "");
   const trackerParams = TRACKERS.map((t) => `&tr=${encodeURIComponent(t)}`).join("");
   const magnet = `magnet:?xt=urn:btih:${infoHash}&dn=${encodeURIComponent(name || "")}${trackerParams}`;
 
-  // Try debrid if enabled — no WebTorrent fallback
-  const debrid = getDebridProvider();
-  const debridOn = debrid && getDebridMode() === "on";
-  if (debridOn) {
-    try {
-      const stream = await debrid.unrestrict(magnet, fileIdx);
-      log("info", "Play-torrent via debrid", { infoHash, filename: stream.filename });
-      const debridStreamKey = setActiveDebridStream(infoHash, stream.url, stream.files);
-      return res.json({
-        infoHash,
-        fileIndex: stream.fileIndex,
-        fileName: stream.filename,
-        torrentName: name || stream.filename,
-        totalSize: stream.filesize,
-        tags,
-        debridStreamKey,
-      } satisfies TorrentPlayResult);
-    } catch (err) {
-      log("err", "Debrid failed", { infoHash, error: (err as Error).message });
-      return res.status(502).json({ error: "debrid_failed" });
-    }
-  }
-
-  const existing = client().torrents.find(
-    (t) => t.infoHash === infoHash || t.infoHash === infoHash.toLowerCase()
-  );
-
   try {
-    if (existing) {
-      if (existing.files && existing.files.length > 0) {
-        const result = respondWithTorrent(existing, season, episode, tags, fileIdx);
-        if (result) return res.json(result);
-        // Torrent is ready but no matching video — don't wait for "ready" (it already fired)
-        log("info", "Existing torrent has no matching video, retrying fresh", { infoHash: existing.infoHash });
-        try { existing.destroy({ destroyStore: false }); } catch {}
-      } else {
-        await new Promise<void>((resolve, reject) => {
-          const timeout = setTimeout(() => reject(new Error("Timed out")), 30000);
-          existing.on("ready", () => { clearTimeout(timeout); resolve(); });
-          existing.on("error", (err) => { clearTimeout(timeout); reject(err); });
-        });
-        const result = respondWithTorrent(existing, season, episode, tags, fileIdx);
-        if (result) return res.json(result);
-        try { existing.destroy({ destroyStore: false }); } catch {}
-      }
-    }
-
-    await new Promise<TorrentPlayResult>((resolve, reject) => {
-      const timeout = setTimeout(() => reject(new Error("Timed out")), 30000);
-      let torrent: Torrent;
-      try {
-        torrent = client().add(magnet, { path: DOWNLOAD_PATH, deselect: true });
-      } catch (err) {
-        clearTimeout(timeout);
-        reject(err);
-        return;
-      }
-      torrent.on("error", (err) => { clearTimeout(timeout); reject(err); });
-      torrent.on("ready", () => {
-        clearTimeout(timeout);
-        torrent.on("done", () => {
-          torrent.pause();
-        });
-        torrent.on("error", (err) => log("err", "Torrent error", { error: (err as Error).message }));
-        const result = respondWithTorrent(torrent, season, episode, tags, fileIdx);
-        if (!result) { reject(new Error("No video files")); return; }
-        resolve(result);
-      });
-    }).then((data) => {
-      if (!res.headersSent) res.json(data);
-    }).catch((err) => {
-      log("err", "Play-torrent failed", { error: (err as Error).message });
-      if (!res.headersSent) res.status(500).json({ error: "stream_failed" });
-    });
+    const stream = await debrid.unrestrict(magnet, fileIdx);
+    log("info", "Play-torrent via debrid", { infoHash, filename: stream.filename });
+    const debridStreamKey = setActiveDebridStream(infoHash, stream.url, stream.files);
+    return res.json({
+      infoHash,
+      fileIndex: stream.fileIndex,
+      fileName: stream.filename,
+      torrentName: name || stream.filename,
+      totalSize: stream.filesize,
+      tags,
+      debridStreamKey,
+    } satisfies TorrentPlayResult);
   } catch (err) {
-    log("err", "Play-torrent failed", { error: (err as Error).message });
-    if (!res.headersSent) res.status(500).json({ error: "stream_failed" });
+    log("err", "Debrid failed", { infoHash, error: (err as Error).message });
+    return res.status(502).json({ error: "debrid_failed" });
   }
 });
-
-function findLargestVideo(torrent: Torrent) {
-  return findLargestVideoFile(torrent.files);
-}
-
-function findEpisodeFile(torrent: Torrent, season: number, episode: number) {
-  return findEpisodeFileFromList(torrent.files, season, episode);
-}
 
 }

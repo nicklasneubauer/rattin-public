@@ -110,13 +110,6 @@ export function probeMedia(filePath: string, probeCache: Map<string, ProbeResult
   });
 }
 
-interface TorrentFileForServe {
-  length: number;
-  deselect(): void;
-  select(): void;
-  createReadStream(opts?: { start?: number; end?: number }): Readable;
-}
-
 /**
  * Serve a complete file from disk with proper range support.
  */
@@ -145,45 +138,6 @@ export function serveFile(filePath: string, fileSize: number, contentType: strin
       "X-Accel-Buffering": "no",
     });
     const s = createReadStream(filePath);
-    s.on("error", () => s.destroy());
-    res.on("close", () => s.destroy());
-    s.pipe(res);
-  }
-}
-
-/**
- * Stream from WebTorrent (still downloading, native format).
- * Deselects file before creating the stream so the FileIterator's internal
- * selection (priority 1) becomes the sole active selection.
- */
-export function serveFromTorrent(file: TorrentFileForServe, req: Request, res: Response): void {
-  const range = req.headers.range;
-  const size = file.length;
-  file.deselect();
-  res.on("close", () => { try { file.select(); } catch {} });
-  if (range) {
-    const parts = range.replace(/bytes=/, "").split("-");
-    const start = parseInt(parts[0], 10);
-    const end = parts[1] ? parseInt(parts[1], 10) : size - 1;
-    res.writeHead(206, {
-      "Content-Range": `bytes ${start}-${end}/${size}`,
-      "Accept-Ranges": "bytes",
-      "Content-Length": end - start + 1,
-      "Content-Type": "video/mp4",
-      "X-Accel-Buffering": "no",
-    });
-    const s = file.createReadStream({ start, end });
-    s.on("error", () => s.destroy());
-    res.on("close", () => s.destroy());
-    s.pipe(res);
-  } else {
-    res.writeHead(200, {
-      "Content-Length": size,
-      "Content-Type": "video/mp4",
-      "Accept-Ranges": "bytes",
-      "X-Accel-Buffering": "no",
-    });
-    const s = file.createReadStream();
     s.on("error", () => s.destroy());
     res.on("close", () => s.destroy());
     s.pipe(res);

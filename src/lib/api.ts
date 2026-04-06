@@ -87,16 +87,6 @@ export async function playTorrent(infoHash: string, name: string, season?: numbe
   return res.json();
 }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export async function fetchLivePeers(infoHashes: string[]): Promise<Record<string, { numPeers: number; downloadSpeed: number }>> {
-  const res = await fetch("/api/live-peers", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ infoHashes }),
-  });
-  return res.json();
-}
-
 export async function checkAvailability(items: Array<{ id: number; title: string; year?: number; type: string }>): Promise<Set<number>> {
   const res = await fetch("/api/check-availability", {
     method: "POST",
@@ -191,22 +181,13 @@ export function verifyDebridKey(): Promise<any> {
   return get("/api/debrid/verify");
 }
 
-export async function setDebridConfig(apiKey: string, provider = "realdebrid", mode = "always"): Promise<void> {
+export async function setDebridConfig(apiKey: string, provider = "realdebrid"): Promise<void> {
   const res = await fetch("/api/debrid/config", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ apiKey, provider, mode }),
+    body: JSON.stringify({ apiKey, provider }),
   });
   if (!res.ok) throw new Error("config_failed");
-}
-
-export async function setDebridMode(mode: "always" | "cached"): Promise<void> {
-  const res = await fetch("/api/debrid/mode", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ mode }),
-  });
-  if (!res.ok) throw new Error("mode_failed");
 }
 
 export async function deleteDebridConfig(): Promise<void> {

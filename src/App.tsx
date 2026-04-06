@@ -5,6 +5,7 @@ import Navbar from "./components/Navbar";
 import MiniPlayer from "./components/MiniPlayer";
 import RemoteNowPlaying from "./components/RemoteNowPlaying";
 import TmdbSetup from "./components/TmdbSetup";
+import GermanyWarning from "./components/GermanyWarning";
 import Home from "./pages/Home";
 import Detail from "./pages/Detail";
 import Player from "./pages/Player";
@@ -96,6 +97,9 @@ function AppRoutes() {
 
 export default function App() {
   const [tmdbReady, setTmdbReady] = useState<boolean | null>(null);
+  const [warningAccepted, setWarningAccepted] = useState(() => {
+    try { return localStorage.getItem("germany_warning_accepted") === "1"; } catch { return false; }
+  });
 
   useEffect(() => {
     // Phone remote uses the desktop's TMDB key — skip the setup gate
@@ -114,6 +118,13 @@ export default function App() {
       fetch("/api/auth/persist").catch(() => {});
     }
   }, []);
+
+  if (!warningAccepted) {
+    return <GermanyWarning onAccept={() => {
+      try { localStorage.setItem("germany_warning_accepted", "1"); } catch {}
+      setWarningAccepted(true);
+    }} />;
+  }
 
   if (tmdbReady === null) return null; // loading
   if (!tmdbReady) return <TmdbSetup onComplete={() => setTmdbReady(true)} />;

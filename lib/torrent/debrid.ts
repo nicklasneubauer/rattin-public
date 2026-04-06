@@ -28,12 +28,9 @@ export interface DebridProvider {
   validateKey(): Promise<{ valid: boolean; premium: boolean; expiration: string | null; username: string | null }>;
 }
 
-export type DebridMode = "on" | "off";
-
 interface DebridConfig {
   provider: string;
   apiKey: string;
-  mode?: DebridMode;
 }
 
 interface RDTorrentInfo {
@@ -77,17 +74,9 @@ export function loadConfig(): DebridConfig | null {
   }
 }
 
-export function saveConfig(provider: string, apiKey: string, mode: DebridMode = "on"): void {
+export function saveConfig(provider: string, apiKey: string): void {
   mkdirSync(CONFIG_DIR, { recursive: true, mode: 0o700 });
-  writeFileSync(CONFIG_PATH, JSON.stringify({ provider, apiKey, mode }), { mode: 0o600 });
-}
-
-export function getDebridMode(): DebridMode {
-  const cfg = loadConfig();
-  // Migrate old config values ("always"/"cached" → "on")
-  const mode = cfg?.mode as string | undefined;
-  if (!mode || mode === "always" || mode === "cached") return "on";
-  return mode as DebridMode;
+  writeFileSync(CONFIG_PATH, JSON.stringify({ provider, apiKey }), { mode: 0o600 });
 }
 
 export function deleteConfig(): void {

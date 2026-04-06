@@ -34,7 +34,7 @@ import { useAudioTracks } from "../lib/useAudioTracks";
 import { useSeek } from "../lib/useSeek";
 import { useIntro } from "../lib/useIntro";
 import { formatBytes } from "../lib/utils";
-import { playTorrent, fetchLivePeers, fetchLanIp, searchStreams, reportWatchProgress } from "../lib/api";
+import { playTorrent, fetchLanIp, searchStreams, reportWatchProgress } from "../lib/api";
 import { encode } from "uqr";
 import { waitForBridge, mpvPlay, mpvSeek, mpvSetAudioTrack, mpvSetSubtitleTrack, mpvStop, mpvStopAndWait, mpvSetTitle, onMpvTimeChanged, onMpvDurationChanged, onMpvEofReached, onMpvPauseChanged, onNativeSubChanged, onNativeAudioChanged, onNativeSubSizeChanged, onBackRequested, onToggleSourcePanel, mpvSetSourceCount, mpvNotifySourcePanel, mpvSetPoster, mpvSetLoadingStatus, mpvSetSlowWarning } from "../lib/native-bridge";
 import { playbackKey, shouldRestorePosition } from "../lib/playback-position";
@@ -76,9 +76,6 @@ export default function Player() {
   sourcesRef.current = sources;
   const [showSources, setShowSources] = useState(false);
   const [switchingSource, setSwitchingSource] = useState<string | null>(null);
-  const [livePeers, setLivePeers] = useState<Record<string, { numPeers: number; downloadSpeed: number }>>({});
-  const livePeerTimer = useRef<ReturnType<typeof setInterval> | undefined>(undefined);
-
   // Fetch sources for current content (enables source picker on desktop + remote)
   useEffect(() => {
     if (!state?.title) return;
@@ -100,19 +97,7 @@ export default function Player() {
     mpvNotifySourcePanel(showSources);
   }, [showSources]);
 
-  // Poll live peers only for the currently playing torrent
-  useEffect(() => {
-    if (!showSources || !active?.infoHash) {
-      clearInterval(livePeerTimer.current);
-      return;
-    }
-    const poll = () => {
-      fetchLivePeers([active.infoHash]).then(setLivePeers).catch(() => {});
-    };
-    poll();
-    livePeerTimer.current = setInterval(poll, 3000);
-    return () => clearInterval(livePeerTimer.current);
-  }, [showSources, active?.infoHash]);
+  // No live peer polling needed — debrid-only mode
 
   // Switch to a different source — full stop-and-respawn like content switching
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -216,24 +201,14 @@ export default function Player() {
 
   // Forward loading status to QML overlay
   useEffect(() => {
-    const isDebrid = !!state?.debridStreamKey;
     let status: string;
-    if (isDebrid) {
+    if (dlProgress < 1) {
       status = "Loading stream...";
-    } else if (numPeers === 0 && dlProgress < 1) {
-      status = "Connecting to peers...";
-    } else if (dlProgress < 1) {
-      const speed = dlSpeed >= 1048576
-        ? `${(dlSpeed / 1048576).toFixed(1)} MB/s`
-        : dlSpeed >= 1024
-          ? `${(dlSpeed / 1024).toFixed(0)} KB/s`
-          : `${dlSpeed} B/s`;
-      status = `Connected to ${numPeers} peer${numPeers !== 1 ? "s" : ""} \u00b7 ${speed}`;
     } else {
       status = "Starting playback...";
     }
     mpvSetLoadingStatus(status);
-  }, [numPeers, dlSpeed, dlProgress, state?.debridStreamKey]);
+  }, [dlProgress]);
 
   // Sync PlayerContext.active with URL params (Detail.tsx navigates here without calling startStream)
   useEffect(() => {
@@ -622,7 +597,6 @@ export default function Player() {
               {/* eslint-disable-next-line @typescript-eslint/no-explicit-any */}
               {sources.map((s: any) => {
                 const isCurrent = s.infoHash === active?.infoHash;
-                const live = isCurrent ? livePeers[s.infoHash] : null;
                 const isSwitching = switchingSource === s.infoHash;
                 return (
                   <button
@@ -646,8 +620,7 @@ export default function Player() {
                       <span className="player-source-provider">{s.source?.toUpperCase()}</span>
                       <span className="player-source-seeds">
                         <span className="player-source-seed-dot" />
-                        {live ? live.numPeers : s.seeders}
-                        {live && <span className="player-source-seed-label">live</span>}
+                        {s.seeders}
                       </span>
                       <span className="player-source-size">{formatBytes(s.size)}</span>
                       {isSwitching && <span className="player-source-switching">Switching...</span>}

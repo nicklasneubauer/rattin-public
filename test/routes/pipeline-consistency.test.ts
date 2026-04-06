@@ -24,7 +24,7 @@ describe("Pipeline consistency", () => {
       assert.equal(res.status, 404);
     });
 
-    it("uses debrid URL when torrent not in WebTorrent", async () => {
+    it("uses debrid URL for subtitle extraction", async () => {
       // Set up debrid config + play to store debrid state
       await fetch(`${baseUrl}/api/debrid/config`, {
         method: "POST",

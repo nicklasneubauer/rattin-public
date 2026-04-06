@@ -1,10 +1,8 @@
 import express, { type Request, type Response, type NextFunction } from "express";
 import path from "path";
-import { statSync, readFileSync, writeFileSync, mkdirSync } from "fs";
+import { readFileSync } from "fs";
 import { fileURLToPath } from "url";
-import { sessionsPath, downloadDir } from "./lib/storage/paths.js";
 import { tmdbCache } from "./lib/cache/cache.js";
-import { pruneOrphans, cacheStats } from "./lib/cache/torrent-caches.js";
 import { createIdleTracker } from "./lib/idle-tracker.js";
 import { createApiAccessControl } from "./lib/access-control.js";
 import { createContext } from "./lib/torrent/server-context.js";
@@ -20,19 +18,17 @@ import cacheRoutes from "./routes/cache.js";
 import openUrlRoutes from "./routes/open-url.js";
 import storageRoutes from "./routes/storage.js";
 import { sweepOldFiles, evictIfLowSpace } from "./lib/cache/cache-cleanup.js";
-import type { ServerContext, TorrentClient, IdleTracker } from "./lib/types.js";
+import type { ServerContext, IdleTracker } from "./lib/types.js";
 import type { WatchHistory } from "./lib/storage/watch-history.js";
 import type { SavedList } from "./lib/storage/saved-list.js";
 
 interface CreateAppOverrides {
   __dirname?: string;
-  client?: TorrentClient;
-  deferClient?: boolean;
 }
 
 interface AppContext {
   app: ReturnType<typeof express>;
-  client: ServerContext["client"];
+  DOWNLOAD_PATH: string;
   durationCache: ServerContext["durationCache"];
   seekIndexCache: ServerContext["seekIndexCache"];
   seekIndexPending: ServerContext["seekIndexPending"];
@@ -48,18 +44,17 @@ interface AppContext {
   savedList: SavedList;
   idleTracker: IdleTracker;
   pcAuthToken: string;
-  initClient: ServerContext["initClient"];
 }
 
 export function createApp(overrides: CreateAppOverrides = {}): AppContext {
   const __dirname = overrides.__dirname || path.dirname(fileURLToPath(import.meta.url));
   const app = express();
-  const ctx = createContext(overrides);
+  const ctx = createContext();
   const {
     durationCache, seekIndexCache, seekIndexPending,
     activeFiles, completedFiles, streamTracker, activeTranscodes,
     availabilityCache, AVAIL_TTL, introCache, probeCache, pcAuthToken,
-    log, cleanupTorrentCaches, rcSessions,
+    log, rcSessions,
   } = ctx;
 
 app.use(express.json());
@@ -81,20 +76,9 @@ const idleTracker = createIdleTracker({
   onSoftIdle() {
     // Purge expired TMDB entries
     tmdbCache.purgeExpired();
-    // Destroy torrents that have no active streams
-    for (const torrent of [...ctx.client.torrents]) {
-      const st = streamTracker.get(torrent.infoHash);
-      if (!st || st.count === 0) {
-        cleanupTorrentCaches(torrent.infoHash, torrent);
-        log("info", "Soft idle: removing unstreamed torrent", { name: torrent.name });
-        torrent.destroy({ destroyStore: false });
-        if (st?.idleTimer) clearTimeout(st.idleTimer);
-        streamTracker.delete(torrent.infoHash);
-      }
-    }
   },
   onHardIdle() {
-    // Aggressive cleanup — but respect active streams
+    // Aggressive cleanup
     durationCache.clear();
     seekIndexCache.clear();
     seekIndexPending.clear();
@@ -103,23 +87,9 @@ const idleTracker = createIdleTracker({
     tmdbCache.clear();
     probeCache.clear();
     introCache.clear();
-    const activeHashes = new Set<string>();
     for (const [hash, st] of streamTracker) {
-      if (st.count > 0) {
-        activeHashes.add(hash);
-      } else {
-        if (st.idleTimer) clearTimeout(st.idleTimer);
-        streamTracker.delete(hash);
-      }
-    }
-    for (const torrent of [...ctx.client.torrents]) {
-      if (activeHashes.has(torrent.infoHash)) {
-        log("info", "Hard idle: keeping actively-streamed torrent", { name: torrent.name });
-        continue;
-      }
-      cleanupTorrentCaches(torrent.infoHash, torrent);
-      log("info", "Hard idle: removing torrent", { name: torrent.name });
-      torrent.destroy({ destroyStore: false });
+      if (st.idleTimer) clearTimeout(st.idleTimer);
+      streamTracker.delete(hash);
     }
     log("info", "Hard idle cleanup complete");
   },
@@ -152,24 +122,18 @@ storageRoutes(app, ctx);
 
 // Disk space janitor — every 60s, evict oldest cache files if free space < 2GB
 const _diskJanitor = setInterval(() => {
-  const activeHashes = new Set(ctx.client.torrents.filter((t) => {
-    const st = streamTracker.get(t.infoHash);
-    return st && st.count > 0;
-  }).map((t) => t.infoHash));
-  evictIfLowSpace(ctx.DOWNLOAD_PATH, activeHashes, log).catch(() => {});
+  evictIfLowSpace(ctx.DOWNLOAD_PATH, new Set(), log).catch(() => {});
 }, 60 * 1000);
 if (_diskJanitor.unref) _diskJanitor.unref();
 
-// Cache janitor — every 5 min, prune entries for removed torrents
+// Cache janitor — every 5 min, prune expired availability entries
 const _cacheJanitor = setInterval(() => {
-  const activeHashes = new Set(ctx.client.torrents.map((t) => t.infoHash));
-  let pruned = pruneOrphans(activeHashes, statSync);
-  // Availability cache has its own TTL — prune separately
   const now = Date.now();
+  let pruned = 0;
   for (const [key, entry] of availabilityCache) {
     if (now - entry.ts > AVAIL_TTL) { availabilityCache.delete(key); pruned++; }
   }
-  if (pruned > 0) log("info", "Cache janitor", { pruned, ...cacheStats(), availability: availabilityCache.size });
+  if (pruned > 0) log("info", "Cache janitor", { pruned, availability: availabilityCache.size });
 }, 5 * 60 * 1000);
 if (_cacheJanitor.unref) _cacheJanitor.unref();
 
@@ -179,7 +143,7 @@ app.get("/{*splat}", (_req: Request, res: Response) => {
 });
 
   return {
-    app, get client() { return ctx.client; }, initClient: ctx.initClient,
+    app, DOWNLOAD_PATH: ctx.DOWNLOAD_PATH,
     durationCache, seekIndexCache, seekIndexPending,
     activeFiles, completedFiles, streamTracker, activeTranscodes, availabilityCache,
     probeCache, introCache, rcSessions,
@@ -196,39 +160,9 @@ const isMain = process.argv[1] && (
   process.argv[1].endsWith("\\server.js") ||
   process.argv[1].endsWith("\\server.ts")
 );
-// ── Session persistence (for VPN toggle restarts) ─────────────────
-const SESSIONS_PATH = sessionsPath();
-
-interface SessionEntry { infoHash: string; magnetURI: string; fileIndex: number }
-
-function dumpSessions(client: ServerContext["client"]): void {
-  try {
-    const sessions: SessionEntry[] = client.torrents.map((t) => ({
-      infoHash: t.infoHash,
-      magnetURI: t.magnetURI,
-      fileIndex: 0,
-    }));
-    mkdirSync(path.dirname(SESSIONS_PATH), { recursive: true });
-    writeFileSync(SESSIONS_PATH, JSON.stringify(sessions));
-  } catch {}
-}
-
-function restoreSessions(client: ServerContext["client"], downloadPath: string): void {
-  try {
-    const raw = readFileSync(SESSIONS_PATH, "utf8");
-    const sessions = JSON.parse(raw) as SessionEntry[];
-    for (const s of sessions) {
-      if (s.magnetURI && !client.torrents.find((t) => t.infoHash === s.infoHash)) {
-        client.add(s.magnetURI, { path: downloadPath, deselect: true });
-      }
-    }
-    // Clear after restore — single use
-    writeFileSync(SESSIONS_PATH, "[]");
-  } catch {}
-}
 
 if (isMain) {
-  const ctx = createApp({ deferClient: true });
+  const ctx = createApp();
   const { app, activeTranscodes } = ctx;
 
   function cleanup() {
@@ -236,20 +170,13 @@ if (isMain) {
     // Flush persistent stores before exit
     ctx.watchHistory.shutdown();
     ctx.savedList.shutdown();
-    dumpSessions(ctx.client);
     // Kill any active ffmpeg transcode processes so they don't linger as orphans
     for (const [key, entry] of activeTranscodes) {
       entry.cleanup();
       activeTranscodes.delete(key);
     }
-    ctx.client.destroy(() => {
-      console.log(`[${new Date().toISOString().slice(11, 23)}] INFO  Stopped`);
-      process.exit(0);
-    });
-    // Safety timeout must be shorter than Qt shell's 3s waitForFinished,
-    // otherwise Qt escalates to SIGKILL on tsx and this process becomes
-    // an orphan that lingers until this timeout fires.
-    setTimeout(() => process.exit(1), 2000);
+    console.log(`[${new Date().toISOString().slice(11, 23)}] INFO  Stopped`);
+    process.exit(0);
   }
 
   process.on("SIGINT", cleanup);
@@ -260,11 +187,7 @@ if (isMain) {
   app.listen(PORT, HOST, () => {
     console.log(`[${new Date().toISOString().slice(11, 23)}] INFO  Rattin running at http://${HOST}:${PORT}`);
 
-    // Phase 2: heavy init — runs after server is listening so the
-    // Qt shell's health-check poll succeeds immediately.
-    const client = ctx.initClient();
-
-    const dlDir = downloadDir();
+    const dlDir = ctx.DOWNLOAD_PATH;
     sweepOldFiles(dlDir, (level, msg, data) => {
       const ts = new Date().toISOString().slice(11, 23);
       const prefix = ({ info: "INFO", warn: "WARN", err: " ERR" } as Record<string, string>)[level] || level;
@@ -273,7 +196,5 @@ if (isMain) {
     }).then((n) => {
       if (n > 0) console.log(`[${new Date().toISOString().slice(11, 23)}] INFO  Swept ${n} stale cache entries`);
     });
-
-    restoreSessions(client, dlDir);
   });
 }

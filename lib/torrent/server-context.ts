@@ -1,10 +1,7 @@
 import path from "path";
-import { statSync } from "fs";
-// @ts-expect-error — no @types/webtorrent available
-import WebTorrent from "webtorrent";
 import crypto from "crypto";
 import { BoundedMap } from "../cache/bounded-map.js";
-import { registerCache, cleanupHash } from "../cache/torrent-caches.js";
+import { registerCache } from "../cache/torrent-caches.js";
 import { downloadDir, transcodeDir, dataDir } from "../storage/paths.js";
 import { JsonStore } from "../storage/store.js";
 import { WatchHistory } from "../storage/watch-history.js";
@@ -15,29 +12,10 @@ import type { Request, Response, NextFunction } from "express";
 import type {
   CompletedFile, StreamEntry, ActiveTranscode,
   AvailEntry, IntroEntry, ProbeResult, RCSession, SeekEntry,
-  Torrent, TorrentFile, TorrentClient, LogLevel, ServerContext,
+  LogLevel, ServerContext,
 } from "../types.js";
 
-interface CreateContextOverrides {
-  client?: TorrentClient;
-  deferClient?: boolean;
-}
-
-export function createContext(overrides: CreateContextOverrides = {}): ServerContext {
-  let clientReady = !overrides.deferClient;
-  let client: TorrentClient = overrides.client || (overrides.deferClient
-    ? { torrents: [], destroy(cb?: (err?: Error) => void) { cb?.(); } } as unknown as TorrentClient
-    : new WebTorrent() as unknown as TorrentClient);
-
-  function initClient(): TorrentClient {
-    if (clientReady) return client;
-    clientReady = true;
-    if (!overrides.client) {
-      client = new WebTorrent() as unknown as TorrentClient;
-    }
-    return client;
-  }
-
+export function createContext(): ServerContext {
   const DOWNLOAD_PATH = downloadDir();
   const TRANSCODE_PATH = transcodeDir();
 
@@ -57,8 +35,6 @@ export function createContext(overrides: CreateContextOverrides = {}): ServerCon
   registerCache("activeFiles", activeFiles as Map<string, unknown>, "hash");
 
   const introCache = new BoundedMap<IntroEntry>(100); // "tmdbId:season" -> { intro_start, intro_end, source }
-  // Not registered with torrent-caches — keyed by tmdbId, not infoHash.
-  // BoundedMap LRU eviction handles size; entries are cross-torrent so cleanup-by-hash doesn't apply.
 
   const probeCache = new BoundedMap<ProbeResult>(50); // filePath -> result
   registerCache("probeCache", probeCache as unknown as Map<string, unknown>, "path");
@@ -100,97 +76,12 @@ export function createContext(overrides: CreateContextOverrides = {}): ServerCon
     console.log(`[${ts}] ${prefix}  ${msg}${extra}`);
   }
 
-  function diskPath(torrent: Torrent, file: TorrentFile): string {
-    return path.join(DOWNLOAD_PATH, file.path);
-  }
-
-  function isFileComplete(torrent: Torrent, file: TorrentFile): boolean {
-    if (file.length > 0 && file.downloaded < file.length) return false;
-    try {
-      const stat = statSync(diskPath(torrent, file));
-      return stat.size === file.length;
-    } catch {
-      return false;
-    }
-  }
-
-  // Clean all caches for a torrent — delegates to central registry
-  function cleanupTorrentCaches(infoHash: string, torrent?: Torrent): void {
-    // Persist paths for completed files so they can be served after torrent removal
-    if (torrent?.files) {
-      for (let i = 0; i < torrent.files.length; i++) {
-        const f = torrent.files[i];
-        const fp = diskPath(torrent, f);
-        try {
-          const stat = statSync(fp);
-          if (stat.size === f.length && stat.size > 0) {
-            completedFiles.set(`${infoHash}:${i}`, { path: fp, size: f.length, name: f.name });
-          }
-        } catch { /* file doesn't exist */ }
-      }
-    }
-    const filePaths = torrent?.files
-      ? torrent.files.map((f: TorrentFile) => diskPath(torrent, f))
-      : [];
-    cleanupHash(infoHash, filePaths);
-  }
-
-  function trackStreamOpen(infoHash: string): void {
-    const entry = streamTracker.get(infoHash) || { count: 0, idleTimer: null };
-    entry.count++;
-    if (entry.idleTimer) { clearTimeout(entry.idleTimer); entry.idleTimer = null; }
-    streamTracker.set(infoHash, entry);
-  }
-
-  function trackStreamClose(infoHash: string): void {
-    const entry = streamTracker.get(infoHash);
-    if (!entry) return;
-    entry.count = Math.max(0, entry.count - 1);
-    if (entry.count > 0) return;
-    // All streams closed — kill background transcodes after 2 min
-    // If torrent has completed files on disk, just pause it instead of destroying
-    // (destroying forces a slow re-add from peers next time the user plays it)
-    entry.idleTimer = setTimeout(() => {
-      const torrent = client.torrents.find((t: Torrent) => t.infoHash === infoHash);
-      if (torrent) {
-        const hasCompleteFiles = torrent.files.some((f: TorrentFile) => {
-          try { return f.length > 0 && statSync(diskPath(torrent, f)).size === f.length; }
-          catch { return false; }
-        });
-        if (hasCompleteFiles) {
-          if (!torrent.paused) torrent.pause();
-          log("info", "Paused idle torrent (files on disk)", { name: torrent.name });
-        } else {
-          cleanupTorrentCaches(infoHash, torrent);
-          log("info", "Auto-removing idle torrent", { name: torrent.name });
-          torrent.destroy({ destroyStore: false });
-        }
-      }
-      streamTracker.delete(infoHash);
-    }, 2 * 60 * 1000);
-    if (entry.idleTimer.unref) entry.idleTimer.unref();
-  }
-
-  // Middleware that auto-tracks stream open/close for any /api/stream* route.
-  // INVARIANT: Every endpoint that serves torrent data MUST go through this
-  // middleware, or the idle timer will destroy the torrent prematurely.
-  function streamTracking(req: Request, res: Response, next: NextFunction): void {
-    const infoHash = req.params.infoHash as string | undefined;
-    if (!infoHash) return next();
-    trackStreamOpen(infoHash);
-    res.on("close", () => trackStreamClose(infoHash));
-    next();
-  }
-
   return {
-    get client() { return client; },
-    initClient,
     DOWNLOAD_PATH, TRANSCODE_PATH,
     durationCache, seekIndexCache, seekIndexPending,
     activeFiles, completedFiles, streamTracker, activeTranscodes,
     availabilityCache, AVAIL_TTL, introCache, probeCache, pcAuthToken,
     rcSessions, watchHistory, savedList,
-    log, diskPath, isFileComplete, cleanupTorrentCaches,
-    trackStreamOpen, trackStreamClose, streamTracking,
+    log,
   };
 }
